@@ -14282,7 +14282,10 @@ async function rerpMostrarVista(vista){
   document.getElementById('rerp-vista-ocup').style.display = vista === 'ocup' ? 'block' : 'none';
   document.getElementById('rerp-vista-desf').style.display = vista === 'desf' ? 'block' : 'none';
   document.getElementById('btn-rerp-exportar').style.display = (vista === 'fact' || vista === 'desf') ? '' : 'none';
-  if(vista === 'desf' && rerpDataCache){ rerpDesfRender(); }
+  if(vista === 'desf' && rerpDataCache){
+    if(!equiposCache || equiposCache.length === 0){ try{ await loadEquipos(); } catch(e){ console.error(e); } }
+    rerpDesfRender();
+  }
   if(vista === 'ocup' && rerpDataCache){
     if(!equiposCache || equiposCache.length === 0){ try{ await loadEquipos(); } catch(e){ console.error(e); } }
     const meses = rerpOcupMesesDisponibles();
@@ -14986,6 +14989,51 @@ function rerpDesfMesesDe(eIso, vIso){
 const rerpDesfNuevo = ()=> ({ bruto:0, brutoConPeriodo:0, ant:0, cur:0, adel:0, a1:0, a2:0, a3:0, nc:0, sinPeriodo:0, lineas:0, porSuc:{}, porCliente:{} });
 function rerpDesfSumar(o, k, w){ if(!o[k]) o[k] = { bruto:0, ant:0, adel:0 }; o[k].bruto += w.bruto; o[k].ant += w.ant; o[k].adel += w.adel; }
 
+
+// Días de utilización (días-máquina) según el mismo criterio que la solapa Ocupación: solo máquinas propias,
+// un período Entrega→Vencimiento por máquina cuenta una sola vez y se anula si las NC lo dejan sin cubrir.
+function rerpDesfDias(){
+  const d = rerpDataCache; const out = {}; let ok = false;
+  const mapSerie = new Map();
+  (equiposCache || []).forEach(e=>{ if(e.numero_serie) mapSerie.set(rerpOcupSerie(e.numero_serie), e); });
+  if(!mapSerie.size) return { ok:false, porMes:out };
+  const grupos = new Map();
+  d.filas.forEach(f=>{
+    if(f.clase === 'ND' || !f.entregaIso || !f.vencIso || !f.fechaFactura) return;
+    const items = String(f.items || '').trim();
+    if(/RE-?RENTAL/.test(rerpOcupTxt(`${f.modelo||''} ${items}`)) || /^EQUIPO DE/.test(rerpOcupTxt(items))) return;
+    const eq = mapSerie.get(rerpOcupSerie(items));
+    if(!eq || eq.tipo === 'tercero' || eq.proveedor_tercero || rerpOcupEsAccesorio(eq.modelo)) return;
+    const k = `${eq.id}|${f.entregaIso}|${f.vencIso}`;
+    if(!grupos.has(k)) grupos.set(k, { e:f.entregaIso, v:f.vencIso, fcN:0, fcSum:0, ncN:0, ncSum:0, fm:null });
+    const g = grupos.get(k);
+    if(f.clase === 'NC'){ g.ncN++; g.ncSum += Math.abs(f.monto); }
+    else {
+      g.fcN++; g.fcSum += Math.abs(f.monto);
+      const fm = f.fechaFactura.toISOString().slice(0,7);
+      if(!g.fm || fm < g.fm) g.fm = fm;     // si el período se facturó más de una vez, cuenta con la primera factura
+    }
+  });
+  grupos.forEach(g=>{
+    const cubierto = g.fcN > 0 && (g.ncN === 0 || (g.fcSum > 0 && (g.fcSum - g.ncSum) > g.fcSum * OCUP_NC_TOLERANCIA));
+    if(!cubierto || !g.fm) return;
+    const per = rerpDesfMesesDe(g.e, g.v); if(!per.total) return;
+    const x = out[g.fm] || (out[g.fm] = { tot:0, cur:0, ant:0, a1:0, a2:0, a3:0, adel:0 });
+    per.meses.forEach(p=>{
+      x.tot += p.dias;
+      if(p.key === g.fm) x.cur += p.dias;
+      else if(p.key > g.fm) x.adel += p.dias;
+      else {
+        x.ant += p.dias;
+        const dif = (Number(g.fm.slice(0,4)) - Number(p.key.slice(0,4))) * 12 + Number(g.fm.slice(5,7)) - Number(p.key.slice(5,7));
+        if(dif === 1) x.a1 += p.dias; else if(dif === 2) x.a2 += p.dias; else x.a3 += p.dias;
+      }
+    });
+    ok = true;
+  });
+  return { ok, porMes:out };
+}
+
 function rerpDesfCalcular(){
   const d = rerpDataCache; if(!d) return null;
   const porMes = {}, matriz = {}, detalle = [];
@@ -15021,7 +15069,12 @@ function rerpDesfCalcular(){
   const tot = rerpDesfNuevo();
   meses.forEach(k=>{ const m = porMes[k]; ['bruto','brutoConPeriodo','ant','cur','adel','a1','a2','a3','nc','sinPeriodo','lineas'].forEach(c=> tot[c] += m[c]); });
   const pct = m => m.brutoConPeriodo > 0 ? m.ant / m.brutoConPeriodo : 0;
-  return { porMes, meses, matriz, detalle, tot, pct, sinPeriodoTot };
+  const dd = rerpDesfDias();
+  const dTot = { tot:0, cur:0, ant:0, a1:0, a2:0, a3:0, adel:0 };
+  const dia = k => dd.porMes[k] || { tot:0, cur:0, ant:0, a1:0, a2:0, a3:0, adel:0 };
+  meses.forEach(k=>{ const x = dia(k); Object.keys(dTot).forEach(c=> dTot[c] += x[c]); });
+  const pctD = x => x.tot > 0 ? x.ant / x.tot : 0;
+  return { porMes, meses, matriz, detalle, tot, pct, sinPeriodoTot, dias:dd, dia, dTot, pctD };
 }
 
 function rerpDesfPct(x){ return (x*100).toFixed(1).replace('.',',') + ' %'; }
@@ -15037,6 +15090,7 @@ function rerpDesfRender(){
   const M = v => fmtMoney(v, 'ARS');
   const kpi = (l,v,s)=>`<div class="panel" style="padding:14px;"><div class="muted" style="font-size:11px;text-transform:uppercase;">${l}</div><div style="font-size:24px;font-weight:700;margin-top:4px;">${v}</div><div class="muted" style="font-size:11px;margin-top:2px;">${s}</div></div>`;
   const p = r.pct(m);
+  const dm = r.dia(rerpDesfMes);
   const filasMes = r.meses.map(k=>{
     const x = r.porMes[k], pp = r.pct(x);
     return `<tr style="border-top:1px solid var(--border);${k===rerpDesfMes?'background:rgba(56,189,248,0.07);':''}cursor:pointer;" data-desf-mes="${k}">
@@ -15047,7 +15101,8 @@ function rerpDesfRender(){
       <td style="padding:6px 8px;text-align:right;color:${rerpDesfColor(pp)};font-weight:700;">${rerpDesfPct(pp)}</td>
       <td style="padding:6px 8px;min-width:90px;"><div style="background:var(--border);border-radius:4px;height:8px;"><div style="width:${Math.min(100,pp*100*2)}%;background:${rerpDesfColor(pp)};height:8px;border-radius:4px;"></div></div></td>
       <td style="padding:6px 8px;text-align:right;">${M(x.adel)}</td>
-      <td style="padding:6px 8px;text-align:right;">${M(x.nc)}</td></tr>`;
+      <td style="padding:6px 8px;text-align:right;">${M(x.nc)}</td>
+      ${r.dias.ok ? (()=>{ const y = r.dia(k); return `<td style="padding:6px 8px;text-align:right;border-left:1px solid var(--border);">${y.tot.toLocaleString('es-AR')}</td><td style="padding:6px 8px;text-align:right;">${y.cur.toLocaleString('es-AR')}</td><td style="padding:6px 8px;text-align:right;">${y.ant.toLocaleString('es-AR')}</td><td style="padding:6px 8px;text-align:right;color:${rerpDesfColor(r.pctD(y))};font-weight:700;">${rerpDesfPct(r.pctD(y))}</td><td style="padding:6px 8px;text-align:right;">${y.adel.toLocaleString('es-AR')}</td>`; })() : ''}</tr>`;
   }).join('');
   const lista = (obj, n)=> Object.entries(obj).map(([k,v])=>({ nombre:k, ...v, pct: v.bruto>0 ? v.ant/v.bruto : 0 })).sort((a,b)=> b.ant - a.ant).slice(0,n);
   const tabla = (tit, arr, col)=>`<div><div style="font-weight:700;font-size:12.5px;margin:6px 0;">${tit}</div><div style="max-height:300px;overflow:auto;"><table style="width:100%;font-size:12px;border-collapse:collapse;">
@@ -15067,16 +15122,18 @@ function rerpDesfRender(){
         ${kpi('Del mes', M(m.cur), rerpDesfPct(m.brutoConPeriodo ? m.cur/m.brutoConPeriodo : 0) + ' de lo facturado')}
         ${kpi('De meses anteriores', M(m.ant), `1 mes: ${M(m.a1)} · 2 meses: ${M(m.a2)} · 3 o más: ${M(m.a3)}`)}
         ${kpi('Adelantado', M(m.adel), rerpDesfPct(m.brutoConPeriodo ? m.adel/m.brutoConPeriodo : 0) + ' corresponde a meses futuros')}
+        ${r.dias.ok ? kpi('Días de utilización ' + escapeHtml(mesLabel(rerpDesfMes)), `${dm.tot.toLocaleString('es-AR')} días`, `del mes: <b>${dm.cur.toLocaleString('es-AR')}</b> · de meses anteriores: <b>${dm.ant.toLocaleString('es-AR')}</b> (${rerpDesfPct(r.pctD(dm))}) · adelantados: <b>${dm.adel.toLocaleString('es-AR')}</b><br>Anteriores: 1 mes ${dm.a1.toLocaleString('es-AR')} · 2 meses ${dm.a2.toLocaleString('es-AR')} · 3 o más ${dm.a3.toLocaleString('es-AR')}`) : ''}
         ${kpi('Acumulado del archivo', rerpDesfPct(r.pct(r.tot)), `${M(r.tot.ant)} de ${M(r.tot.brutoConPeriodo)}`)}
       </div>
+      <div class="muted" style="font-size:11px;margin-top:10px;">${r.dias.ok ? 'Los días de utilización son días-máquina de máquinas propias (sin re-rental ni accesorios), con el mismo criterio de la solapa Ocupación: cada período Entrega → Vencimiento cuenta una vez, con la primera factura que lo cubrió, y se descarta si una NC lo anula.' : 'No se pudieron calcular los días de utilización: no hay máquinas cargadas en esta sesión (abrí Equipos y volvé a esta solapa).'}</div>
       ${m.sinPeriodo ? `<div class="muted" style="font-size:11px;margin-top:10px;">${M(m.sinPeriodo)} de este mes no traen fechas de Entrega/Vencimiento y no entran en el cálculo.</div>` : ''}
     </div>
     <div class="panel" style="padding:16px;margin-bottom:16px;">
       <div style="font-weight:700;font-size:14px;margin-bottom:8px;">Mes a mes <span class="muted" style="font-weight:400;font-size:11.5px;">(clic en un mes para ver el detalle)</span></div>
       <div style="overflow:auto;"><table style="width:100%;font-size:12.5px;border-collapse:collapse;">
-        <thead><tr style="text-align:left;color:var(--muted);"><th style="padding:6px 8px;">Mes de factura</th><th style="padding:6px 8px;text-align:right;">Facturado (FC+ND)</th><th style="padding:6px 8px;text-align:right;">Del mes</th><th style="padding:6px 8px;text-align:right;">De meses anteriores</th><th style="padding:6px 8px;text-align:right;">% desfasaje</th><th></th><th style="padding:6px 8px;text-align:right;">Adelantado</th><th style="padding:6px 8px;text-align:right;">NC emitidas</th></tr></thead>
+        <thead><tr style="text-align:left;color:var(--muted);"><th style="padding:6px 8px;">Mes de factura</th><th style="padding:6px 8px;text-align:right;">Facturado (FC+ND)</th><th style="padding:6px 8px;text-align:right;">Del mes</th><th style="padding:6px 8px;text-align:right;">De meses anteriores</th><th style="padding:6px 8px;text-align:right;">% desfasaje</th><th></th><th style="padding:6px 8px;text-align:right;">Adelantado</th><th style="padding:6px 8px;text-align:right;">NC emitidas</th>${r.dias.ok ? '<th style="padding:6px 8px;text-align:right;border-left:1px solid var(--border);">Días utiliz.</th><th style="padding:6px 8px;text-align:right;">Días del mes</th><th style="padding:6px 8px;text-align:right;">Días de meses ant.</th><th style="padding:6px 8px;text-align:right;">% días</th><th style="padding:6px 8px;text-align:right;">Días adelant.</th>' : ''}</tr></thead>
         <tbody>${filasMes}</tbody>
-        <tfoot><tr style="border-top:2px solid var(--border);font-weight:700;"><td style="padding:6px 8px;">Total</td><td style="padding:6px 8px;text-align:right;">${M(r.tot.bruto)}</td><td style="padding:6px 8px;text-align:right;">${M(r.tot.cur)}</td><td style="padding:6px 8px;text-align:right;">${M(r.tot.ant)}</td><td style="padding:6px 8px;text-align:right;">${rerpDesfPct(r.pct(r.tot))}</td><td></td><td style="padding:6px 8px;text-align:right;">${M(r.tot.adel)}</td><td style="padding:6px 8px;text-align:right;">${M(r.tot.nc)}</td></tr></tfoot>
+        <tfoot><tr style="border-top:2px solid var(--border);font-weight:700;"><td style="padding:6px 8px;">Total</td><td style="padding:6px 8px;text-align:right;">${M(r.tot.bruto)}</td><td style="padding:6px 8px;text-align:right;">${M(r.tot.cur)}</td><td style="padding:6px 8px;text-align:right;">${M(r.tot.ant)}</td><td style="padding:6px 8px;text-align:right;">${rerpDesfPct(r.pct(r.tot))}</td><td></td><td style="padding:6px 8px;text-align:right;">${M(r.tot.adel)}</td><td style="padding:6px 8px;text-align:right;">${M(r.tot.nc)}</td>${r.dias.ok ? `<td style="padding:6px 8px;text-align:right;border-left:1px solid var(--border);">${r.dTot.tot.toLocaleString('es-AR')}</td><td style="padding:6px 8px;text-align:right;">${r.dTot.cur.toLocaleString('es-AR')}</td><td style="padding:6px 8px;text-align:right;">${r.dTot.ant.toLocaleString('es-AR')}</td><td style="padding:6px 8px;text-align:right;">${rerpDesfPct(r.pctD(r.dTot))}</td><td style="padding:6px 8px;text-align:right;">${r.dTot.adel.toLocaleString('es-AR')}</td>` : ''}</tr></tfoot>
       </table></div>
     </div>
     <div class="panel" style="padding:16px;margin-bottom:16px;">
@@ -15092,13 +15149,13 @@ function rerpDesfRender(){
 
 function rerpDesfAgregarHojas(wb){
   const r = rerpDesfCalcular(); if(!r || !r.meses.length) return;
-  const h1 = ['Mes de factura','Facturado FC+ND (ARS)','Del mes (ARS)','De meses anteriores (ARS)','% desfasaje','De 1 mes antes (ARS)','De 2 meses antes (ARS)','De 3 o más meses antes (ARS)','Adelantado (ARS)','% adelantado','NC emitidas (ARS)','Sin fechas de período (ARS)'];
-  const fila = (lab, x)=> [lab, x.bruto, x.cur, x.ant, r.pct(x), x.a1, x.a2, x.a3, x.adel, x.brutoConPeriodo ? x.adel / x.brutoConPeriodo : 0, x.nc, x.sinPeriodo];
-  const rows = r.meses.map(k=> fila(rerpMesLabelSafe(k), r.porMes[k]));
-  rows.push(fila('TOTAL', r.tot));
+  const h1 = ['Mes de factura','Facturado FC+ND (ARS)','Del mes (ARS)','De meses anteriores (ARS)','% desfasaje','De 1 mes antes (ARS)','De 2 meses antes (ARS)','De 3 o más meses antes (ARS)','Adelantado (ARS)','% adelantado','NC emitidas (ARS)','Sin fechas de período (ARS)','Días de utilización','Días del mes','Días de meses anteriores','% días de meses anteriores','Días de 1 mes antes','Días de 2 meses antes','Días de 3 o más meses antes','Días adelantados'];
+  const fila = (lab, x, y)=> [lab, x.bruto, x.cur, x.ant, r.pct(x), x.a1, x.a2, x.a3, x.adel, x.brutoConPeriodo ? x.adel / x.brutoConPeriodo : 0, x.nc, x.sinPeriodo, y.tot, y.cur, y.ant, r.pctD(y), y.a1, y.a2, y.a3, y.adel];
+  const rows = r.meses.map(k=> fila(rerpMesLabelSafe(k), r.porMes[k], r.dia(k)));
+  rows.push(fila('TOTAL', r.tot, r.dTot));
   const ws1 = XLSX.utils.aoa_to_sheet([h1, ...rows]);
   ws1['!cols'] = h1.map(h=>({wch: Math.max(h.length+2, 16)}));
-  for(let i=1;i<=rows.length;i++){ [4,9].forEach(c=>{ const a = XLSX.utils.encode_cell({r:i,c}); if(ws1[a]) ws1[a].z = '0.0%'; }); }
+  for(let i=1;i<=rows.length;i++){ [4,9,15].forEach(c=>{ const a = XLSX.utils.encode_cell({r:i,c}); if(ws1[a]) ws1[a].z = '0.0%'; }); }
   XLSX.utils.book_append_sheet(wb, ws1, 'Desfasaje');
   // Matriz: filas = mes de factura, columnas = mes devengado
   const devs = [...new Set(r.meses.flatMap(k=> Object.keys(r.matriz[k] || {})))].sort();
