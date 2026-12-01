@@ -14211,19 +14211,8 @@ function rerpOcupCalcular(mesKey){
     g.clientes.forEach(c=> r.clientes.add(c));
   });
 
-  // Máquinas en DEMO: no facturan, pero cuentan para la utilización (si los contratos están cargados)
-  let demoIncluido = false;
-  (contratosCache || []).forEach(c=>{
-    if(!c.es_demo || !c.equipo_id || !c.fecha_salida) return;
-    const eq = (equiposCache || []).find(e=> e.id === c.equipo_id);
-    if(!eq || !esFlotaPropia(eq)) return;
-    const hasta = c.fecha_retiro_real || c.fecha_baja || c.fecha_vencimiento || fin;
-    if(c.fecha_salida > fin || hasta < ini) return;
-    demoIncluido = true;
-    const r = get(eq);
-    for(let i=1;i<=N;i++){ const iso = diaIso(i); if(iso >= c.fecha_salida && iso <= hasta) r.demo[i-1] = 1; }
-    if(c.cliente_nombre) r.clientes.add(c.cliente_nombre + ' (demo)');
-  });
+  // Esta solapa mide utilización FACTURADA en GP: los contratos DEMO no facturan, así que no suman días.
+  const demoIncluido = false;
 
   // Flota: máquinas propias, sin accesorios ni terceros; las dadas de baja solo si tuvieron días en el mes
   const flota = (equiposCache || []).filter(e=> esFlotaPropia(e) && e.estado !== 'baja');
@@ -14377,7 +14366,7 @@ function rerpOcupRender(){
       </div>
 
       ${avisoCorte ? `<div style="border:1px solid #e3a008;background:rgba(227,160,8,0.08);border-radius:8px;padding:9px 12px;font-size:12px;margin-top:12px;">⚠️ El Excel llega hasta el ${fmtDate(rerpDataCache.fechaMax.toISOString().slice(0,10))} por fecha de factura. Lo devengado en este mes y todavía no facturado no aparece, por lo que el porcentaje puede quedar por debajo del real.</div>` : ''}
-      <div class="muted" style="font-size:11px;margin-top:10px;">La flota es la actual (la base no guarda la fecha de alta de cada máquina). ${r.demoIncluido ? 'Los contratos DEMO se suman como días ocupados.' : 'No hay contratos DEMO cargados en esta sesión: los DEMO no suman días.'} ${r.periodosAnulados ? `Períodos anulados por NC: ${r.periodosAnulados}.` : ''} ${r.ndOmitidas ? `Notas de débito omitidas: ${r.ndOmitidas}.` : ''} ${r.sinFechas ? `Líneas sin Entrega/Vencimiento: ${r.sinFechas}.` : ''}</div>
+      <div class="muted" style="font-size:11px;margin-top:10px;">La flota es la actual (la base no guarda la fecha de alta de cada máquina). Mide solo lo facturado en GP: los contratos DEMO no suman días (para la utilización real usá el informe de Utilización de flota). ${r.periodosAnulados ? `Períodos anulados por NC: ${r.periodosAnulados}.` : ''} ${r.ndOmitidas ? `Notas de débito omitidas: ${r.ndOmitidas}.` : ''} ${r.sinFechas ? `Líneas sin Entrega/Vencimiento: ${r.sinFechas}.` : ''}</div>
 
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin-top:10px;">
         ${tablaAgr('Por sucursal', r.porSucursal, 'Sucursal')}
@@ -14993,10 +14982,10 @@ function rerpDesfSumar(o, k, w){ if(!o[k]) o[k] = { bruto:0, ant:0, adel:0 }; o[
 // Días de utilización (días-máquina) según el mismo criterio que la solapa Ocupación: solo máquinas propias,
 // un período Entrega→Vencimiento por máquina cuenta una sola vez y se anula si las NC lo dejan sin cubrir.
 function rerpDesfDias(){
-  const d = rerpDataCache; const out = {}; let ok = false;
+  const d = rerpDataCache; const out = {}, conc = {}; let ok = false;
   const mapSerie = new Map();
   (equiposCache || []).forEach(e=>{ if(e.numero_serie) mapSerie.set(rerpOcupSerie(e.numero_serie), e); });
-  if(!mapSerie.size) return { ok:false, porMes:out };
+  if(!mapSerie.size) return { ok:false, porMes:out, conc };
   const grupos = new Map();
   d.filas.forEach(f=>{
     if(f.clase === 'ND' || !f.entregaIso || !f.vencIso || !f.fechaFactura) return;
@@ -15005,33 +14994,44 @@ function rerpDesfDias(){
     const eq = mapSerie.get(rerpOcupSerie(items));
     if(!eq || eq.tipo === 'tercero' || eq.proveedor_tercero || rerpOcupEsAccesorio(eq.modelo)) return;
     const k = `${eq.id}|${f.entregaIso}|${f.vencIso}`;
-    if(!grupos.has(k)) grupos.set(k, { e:f.entregaIso, v:f.vencIso, fcN:0, fcSum:0, ncN:0, ncSum:0, fm:null });
+    if(!grupos.has(k)) grupos.set(k, { eqId:eq.id, e:f.entregaIso, v:f.vencIso, fcN:0, fcSum:0, ncN:0, ncSum:0, fm:null });
     const g = grupos.get(k);
     if(f.clase === 'NC'){ g.ncN++; g.ncSum += Math.abs(f.monto); }
     else {
       g.fcN++; g.fcSum += Math.abs(f.monto);
       const fm = f.fechaFactura.toISOString().slice(0,7);
-      if(!g.fm || fm < g.fm) g.fm = fm;     // si el período se facturó más de una vez, cuenta con la primera factura
+      if(!g.fm || fm < g.fm) g.fm = fm;
     }
   });
+  // Cada máquina cuenta una sola vez por día (igual que Ocupación); si dos facturas cubren el mismo día, vale el mes de la primera
+  const diaMap = new Map();
   grupos.forEach(g=>{
     const cubierto = g.fcN > 0 && (g.ncN === 0 || (g.fcSum > 0 && (g.fcSum - g.ncSum) > g.fcSum * OCUP_NC_TOLERANCIA));
     if(!cubierto || !g.fm) return;
-    const per = rerpDesfMesesDe(g.e, g.v); if(!per.total) return;
-    const x = out[g.fm] || (out[g.fm] = { tot:0, cur:0, ant:0, a1:0, a2:0, a3:0, adel:0 });
-    per.meses.forEach(p=>{
-      x.tot += p.dias;
-      if(p.key === g.fm) x.cur += p.dias;
-      else if(p.key > g.fm) x.adel += p.dias;
-      else {
-        x.ant += p.dias;
-        const dif = (Number(g.fm.slice(0,4)) - Number(p.key.slice(0,4))) * 12 + Number(g.fm.slice(5,7)) - Number(p.key.slice(5,7));
-        if(dif === 1) x.a1 += p.dias; else if(dif === 2) x.a2 += p.dias; else x.a3 += p.dias;
-      }
-    });
+    const t0 = Date.parse(g.e + 'T12:00:00Z'), t1 = Date.parse(g.v + 'T12:00:00Z');
+    const n = Math.round((t1 - t0) / 86400000) + 1;
+    if(!(n > 0) || n > 3700) return;
+    for(let i=0;i<n;i++){
+      const iso = new Date(t0 + i*86400000).toISOString().slice(0,10);
+      const key = g.eqId + '|' + iso, prev = diaMap.get(key);
+      if(!prev || g.fm < prev) diaMap.set(key, g.fm);
+    }
+  });
+  diaMap.forEach((fm, key)=>{
+    const dm = key.split('|')[1].slice(0,7);
+    (conc[dm] || (conc[dm] = {}))[fm] = ((conc[dm][fm]) || 0) + 1;
+    const x = out[fm] || (out[fm] = { tot:0, cur:0, ant:0, a1:0, a2:0, a3:0, adel:0 });
+    x.tot++;
+    if(dm === fm) x.cur++;
+    else if(dm > fm) x.adel++;
+    else {
+      x.ant++;
+      const dif = (Number(fm.slice(0,4)) - Number(dm.slice(0,4))) * 12 + Number(fm.slice(5,7)) - Number(dm.slice(5,7));
+      if(dif === 1) x.a1++; else if(dif === 2) x.a2++; else x.a3++;
+    }
     ok = true;
   });
-  return { ok, porMes:out };
+  return { ok, porMes:out, conc };
 }
 
 function rerpDesfCalcular(){
@@ -15091,6 +15091,29 @@ function rerpDesfRender(){
   const kpi = (l,v,s)=>`<div class="panel" style="padding:14px;"><div class="muted" style="font-size:11px;text-transform:uppercase;">${l}</div><div style="font-size:24px;font-weight:700;margin-top:4px;">${v}</div><div class="muted" style="font-size:11px;margin-top:2px;">${s}</div></div>`;
   const p = r.pct(m);
   const dm = r.dia(rerpDesfMes);
+  let concHtml = '';
+  if(r.dias.ok){
+    const c = r.dias.conc[rerpDesfMes] || {};
+    const keys = Object.keys(c).sort();
+    const totalMes = keys.reduce((a,k)=> a + c[k], 0);
+    const fN = v => v.toLocaleString('es-AR');
+    const mismo = c[rerpDesfMes] || 0;
+    const ant = keys.filter(k=> k < rerpDesfMes), pos = keys.filter(k=> k > rerpDesfMes);
+    let ocup = null; try{ ocup = rerpOcupCalcular(rerpDesfMes).diasOcupados; }catch(e){}
+    const fila = (t, v, extra='')=>`<tr style="border-top:1px solid var(--border);"><td style="padding:5px 8px;${extra}">${t}</td><td style="padding:5px 8px;text-align:right;${extra}">${fN(v)}</td></tr>`;
+    concHtml = `<div style="margin-top:14px;max-width:560px;">
+      <div style="font-weight:700;font-size:12.5px;margin-bottom:4px;">Conciliación con la solapa Ocupación · ${escapeHtml(mesLabel(rerpDesfMes))}</div>
+      <div class="muted" style="font-size:11px;margin-bottom:6px;">Días-máquina de ${escapeHtml(mesLabel(rerpDesfMes))} según el mes en que se facturaron.</div>
+      <table style="width:100%;font-size:12.5px;border-collapse:collapse;"><tbody>
+        ${fila('Facturados en ' + escapeHtml(mesLabel(rerpDesfMes)) + ' (los "Días del mes" de la tabla)', mismo)}
+        ${ant.map(k=> fila('+ Ya facturados en ' + escapeHtml(mesLabel(k)), c[k])).join('')}
+        ${pos.map(k=> fila('+ Facturados después, en ' + escapeHtml(mesLabel(k)), c[k])).join('')}
+        ${fila('= Días-máquina de ' + escapeHtml(mesLabel(rerpDesfMes)), totalMes, 'font-weight:700;border-top:2px solid var(--border);')}
+        ${ocup != null ? fila('Ocupación informa', ocup, 'color:' + (ocup === totalMes ? 'var(--ok)' : '#e3a008') + ';') : ''}
+      </tbody></table>
+      ${ocup != null && ocup !== totalMes ? `<div class="muted" style="font-size:11px;margin-top:4px;">Diferencia de ${fN(Math.abs(ocup - totalMes))} días: revisá el filtro de flota propia.</div>` : ''}
+    </div>`;
+  }
   const filasMes = r.meses.map(k=>{
     const x = r.porMes[k], pp = r.pct(x);
     return `<tr style="border-top:1px solid var(--border);${k===rerpDesfMes?'background:rgba(56,189,248,0.07);':''}cursor:pointer;" data-desf-mes="${k}">
@@ -15125,6 +15148,7 @@ function rerpDesfRender(){
         ${r.dias.ok ? kpi('Días de utilización ' + escapeHtml(mesLabel(rerpDesfMes)), `${dm.tot.toLocaleString('es-AR')} días`, `del mes: <b>${dm.cur.toLocaleString('es-AR')}</b> · de meses anteriores: <b>${dm.ant.toLocaleString('es-AR')}</b> (${rerpDesfPct(r.pctD(dm))}) · adelantados: <b>${dm.adel.toLocaleString('es-AR')}</b><br>Anteriores: 1 mes ${dm.a1.toLocaleString('es-AR')} · 2 meses ${dm.a2.toLocaleString('es-AR')} · 3 o más ${dm.a3.toLocaleString('es-AR')}`) : ''}
         ${kpi('Acumulado del archivo', rerpDesfPct(r.pct(r.tot)), `${M(r.tot.ant)} de ${M(r.tot.brutoConPeriodo)}`)}
       </div>
+      ${concHtml}
       <div class="muted" style="font-size:11px;margin-top:10px;">${r.dias.ok ? 'Los días de utilización son días-máquina de máquinas propias (sin re-rental ni accesorios), con el mismo criterio de la solapa Ocupación: cada período Entrega → Vencimiento cuenta una vez, con la primera factura que lo cubrió, y se descarta si una NC lo anula.' : 'No se pudieron calcular los días de utilización: no hay máquinas cargadas en esta sesión (abrí Equipos y volvé a esta solapa).'}</div>
       ${m.sinPeriodo ? `<div class="muted" style="font-size:11px;margin-top:10px;">${M(m.sinPeriodo)} de este mes no traen fechas de Entrega/Vencimiento y no entran en el cálculo.</div>` : ''}
     </div>
@@ -15164,6 +15188,15 @@ function rerpDesfAgregarHojas(wb){
   const ws2 = XLSX.utils.aoa_to_sheet([h2, ...rows2]);
   ws2['!cols'] = h2.map((h,i)=>({wch: i===0 ? 30 : 16}));
   XLSX.utils.book_append_sheet(wb, ws2, 'Factura vs devengado');
+  if(r.dias.ok){
+    const dms = Object.keys(r.dias.conc).sort();
+    const fms = [...new Set(dms.flatMap(k=> Object.keys(r.dias.conc[k])))].sort();
+    const h4 = ['Mes de los días \\ Mes de factura', ...fms.map(rerpMesLabelSafe), 'Total días-máquina (= Ocupación)'];
+    const rows4 = dms.map(k=> [rerpMesLabelSafe(k), ...fms.map(f=> r.dias.conc[k][f] || 0), fms.reduce((a,f)=> a + (r.dias.conc[k][f] || 0), 0)]);
+    const ws4 = XLSX.utils.aoa_to_sheet([h4, ...rows4]);
+    ws4['!cols'] = h4.map((h,i)=>({wch: i===0 ? 30 : 16}));
+    XLSX.utils.book_append_sheet(wb, ws4, 'Conciliación días');
+  }
   // Detalle de comprobantes con días de meses anteriores
   const h3 = ['Mes de factura','Sucursal','Cliente','Comprobante','Equipo/Ítem','Modelo','Entrega','Vencimiento','Fecha factura','Monto (ARS)','De meses anteriores (ARS)'];
   const rows3 = r.detalle.map(x=> [rerpMesLabelSafe(x.mes), x.sucursal, x.cliente, x.comprobante, x.items || '', x.modelo || '', fmtDate(x.entrega), fmtDate(x.venc), fmtDate(x.factura), x.monto, x.ant]);
