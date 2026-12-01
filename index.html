@@ -25067,6 +25067,7 @@ function renderHaulottePresup(){
           ${v.estado === 'vigente' && puedeEd ? `<button class="btn small" onclick="confirmarHp(${v.id})">Confirmar</button>` : ''}
           ${v.estado === 'confirmado' && puedeEd ? `<button class="btn small" style="background:#a29bfe;" onclick="facturarHp(${v.id})">Facturado</button>` : ''}
           ${v.estado !== 'anulado' && v.estado !== 'facturado' && puede('haulotte_presupuestos','anular') ? `<button class="btn danger small" onclick="abrirAnularHp(${v.id})">Anular</button>` : ''}
+          ${v.estado === 'anulado' && esMaestro() ? `<button class="btn small" style="background:#22a05a;" title="Solo maestros: vuelve el presupuesto a estado vigente" onclick="reactivarHp(${v.id})">♻ Reactivar</button>` : ''}
         </div></td>
       </tr>`;
   }).join('');
@@ -25515,6 +25516,22 @@ document.getElementById('btn-hpa-confirmar').addEventListener('click', async ()=
     showToast('Presupuesto anulado. Sigue en el listado con historial completo.');
   } catch(err){ console.error(err); showToast('Error al anular: ' + err.message, true); }
 });
+
+// ---------- Reactivar un presupuesto anulado (solo maestros) ----------
+async function reactivarHp(id){
+  if(!esMaestro()){ showToast('Solo un maestro puede reactivar un presupuesto anulado', true); return; }
+  const v = hpCache.find(x => x.id === id); if(!v) return;
+  const num = String(v.numero).padStart(5,'0');
+  const motivo = prompt(`Reactivar el presupuesto N° ${num} (${v.clientes?.razon_social || v.empresa_nombre || '—'}).\nVuelve a estado "vigente" con el mismo número.\n\nMotivo de la reactivación:`);
+  if(motivo === null) return;
+  try{
+    const { error } = await supabaseClient.rpc('hp_reactivar', { p_id: id, p_motivo: motivo.trim() || null });
+    if(error) throw error;
+    await loadHaulottePresup(); renderHaulottePresup(); renderDashboard();
+    showToast(`Presupuesto N° ${num} reactivado (vigente).`);
+  } catch(err){ console.error(err); showToast('No se pudo reactivar: ' + err.message, true); }
+}
+window.reactivarHp = reactivarHp;
 
 // ---------- PDF ----------
 function hpCotDesdeRegistro(v){
