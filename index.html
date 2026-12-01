@@ -2794,6 +2794,7 @@ body.es-maestro .panel-solo-maestro{display:block !important;}
       <div id="rerp-subtabs" style="display:flex;gap:6px;margin:4px 0 16px 0;border-bottom:1px solid var(--border);">
         <button type="button" class="btn secondary rerp-subtab active" data-vista="fact" style="border-radius:8px 8px 0 0;border-bottom:none;">💵 Facturación</button>
         <button type="button" class="btn secondary rerp-subtab" data-vista="ocup" style="border-radius:8px 8px 0 0;border-bottom:none;">📈 Ocupación de flota</button>
+        <button type="button" class="btn secondary rerp-subtab" data-vista="desf" style="border-radius:8px 8px 0 0;border-bottom:none;">⏱ Desfasaje de facturación</button>
       </div>
 
       <div id="rerp-vista-fact">
@@ -2844,6 +2845,7 @@ body.es-maestro .panel-solo-maestro{display:block !important;}
       </div><!-- /rerp-vista-fact -->
 
       <div id="rerp-vista-ocup" style="display:none;"></div>
+      <div id="rerp-vista-desf" style="display:none;"></div>
 
     </div>
   </section>
@@ -14105,6 +14107,7 @@ document.getElementById('btn-rerp-exportar').addEventListener('click', ()=>{
   wsDet['!cols'][2] = {wch:32};
   XLSX.utils.book_append_sheet(wb, wsDet, 'Detalle');
 
+  try{ rerpDesfAgregarHojas(wb); } catch(e){ console.error('Desfasaje en el Excel', e); }
   XLSX.writeFile(wb, `resumen_alquileres_erp_${hoyDMA()}.xlsx`);
   showToast('Excel generado');
 });
@@ -14277,7 +14280,9 @@ async function rerpMostrarVista(vista){
   });
   document.getElementById('rerp-vista-fact').style.display = vista === 'fact' ? 'block' : 'none';
   document.getElementById('rerp-vista-ocup').style.display = vista === 'ocup' ? 'block' : 'none';
-  document.getElementById('btn-rerp-exportar').style.display = vista === 'fact' ? '' : 'none';
+  document.getElementById('rerp-vista-desf').style.display = vista === 'desf' ? 'block' : 'none';
+  document.getElementById('btn-rerp-exportar').style.display = (vista === 'fact' || vista === 'desf') ? '' : 'none';
+  if(vista === 'desf' && rerpDataCache){ rerpDesfRender(); }
   if(vista === 'ocup' && rerpDataCache){
     if(!equiposCache || equiposCache.length === 0){ try{ await loadEquipos(); } catch(e){ console.error(e); } }
     const meses = rerpOcupMesesDisponibles();
@@ -14952,6 +14957,163 @@ function utilExportarPDF(idsSuc){
   });
   document.addEventListener('click', ev => { if(!ev.target.closest('#util-menu-pdf')) $('util-menu-pdf').style.display = 'none'; });
 })();
+
+
+// =========================================================
+// DESFASAJE DE FACTURACIÓN (solapa dentro de Resumen ERP)
+// Cuánto de lo facturado en cada mes corresponde a alquileres devengados en meses anteriores (o adelantados).
+// Cada comprobante se reparte día por día entre el mes de su Entrega y el de su Vencimiento (ambos inclusive)
+// y se compara con el mes de la fecha de factura. Las NC se muestran aparte (no entran en el %).
+// =========================================================
+let rerpDesfMes = null;
+function rerpDesfKeyAdd(key, n){ let [y,m] = key.split('-').map(Number); m += n; y += Math.floor((m-1)/12); m = ((m-1)%12+12)%12+1; return `${y}-${String(m).padStart(2,'0')}`; }
+function rerpDesfMesesDe(eIso, vIso){
+  // [{key, dias}] meses que toca el período Entrega→Vencimiento (inclusive)
+  const out = [];
+  const e = new Date(eIso + 'T12:00:00Z'), v = new Date(vIso + 'T12:00:00Z');
+  const total = Math.round((v - e) / 86400000) + 1;
+  if(!(total > 0) || total > 3700) return { total:0, meses:[] };
+  let cur = eIso.slice(0,7), left = total, diaIni = Number(eIso.slice(8,10));
+  while(left > 0){
+    const [y,m] = cur.split('-').map(Number);
+    const dm = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const dias = Math.min(dm - diaIni + 1, left);
+    out.push({ key:cur, dias });
+    left -= dias; diaIni = 1; cur = rerpDesfKeyAdd(cur, 1);
+  }
+  return { total, meses:out };
+}
+const rerpDesfNuevo = ()=> ({ bruto:0, brutoConPeriodo:0, ant:0, cur:0, adel:0, a1:0, a2:0, a3:0, nc:0, sinPeriodo:0, lineas:0, porSuc:{}, porCliente:{} });
+function rerpDesfSumar(o, k, w){ if(!o[k]) o[k] = { bruto:0, ant:0, adel:0 }; o[k].bruto += w.bruto; o[k].ant += w.ant; o[k].adel += w.adel; }
+
+function rerpDesfCalcular(){
+  const d = rerpDataCache; if(!d) return null;
+  const porMes = {}, matriz = {}, detalle = [];
+  let sinPeriodoTot = 0;
+  d.filas.forEach(f=>{
+    if(!f.fechaFactura) return;
+    const fm = f.fechaFactura.toISOString().slice(0,7);
+    const m = porMes[fm] || (porMes[fm] = rerpDesfNuevo());
+    if(f.clase === 'NC'){ m.nc += f.monto; return; }          // NC: negativas, aparte
+    const monto = f.monto;                                   // FC y ND (positivas)
+    m.bruto += monto; m.lineas++;
+    const per = (f.entregaIso && f.vencIso) ? rerpDesfMesesDe(f.entregaIso, f.vencIso) : { total:0, meses:[] };
+    if(!per.total){ m.sinPeriodo += monto; sinPeriodoTot += monto; return; }
+    m.brutoConPeriodo += monto;
+    const w = { bruto:monto, ant:0, adel:0 };
+    per.meses.forEach(x=>{
+      const parte = monto * x.dias / per.total;
+      const mm = matriz[fm] || (matriz[fm] = {}); mm[x.key] = (mm[x.key] || 0) + parte;
+      if(x.key === fm) m.cur += parte;
+      else if(x.key > fm){ m.adel += parte; w.adel += parte; }
+      else {
+        m.ant += parte; w.ant += parte;
+        const dif = (Number(fm.slice(0,4)) - Number(x.key.slice(0,4))) * 12 + Number(fm.slice(5,7)) - Number(x.key.slice(5,7));
+        if(dif === 1) m.a1 += parte; else if(dif === 2) m.a2 += parte; else m.a3 += parte;
+      }
+    });
+    rerpDesfSumar(m.porSuc, f.sucursal, w);
+    rerpDesfSumar(m.porCliente, f.cliente, w);
+    if(w.ant > 0.5) detalle.push({ mes:fm, sucursal:f.sucursal, cliente:f.cliente, comprobante:f.comprobante, items:f.items, modelo:f.modelo,
+      entrega:f.entregaIso, venc:f.vencIso, factura:f.fechaFactura.toISOString().slice(0,10), monto, ant:w.ant });
+  });
+  const meses = Object.keys(porMes).filter(k=> k !== 'sin-fecha').sort();
+  const tot = rerpDesfNuevo();
+  meses.forEach(k=>{ const m = porMes[k]; ['bruto','brutoConPeriodo','ant','cur','adel','a1','a2','a3','nc','sinPeriodo','lineas'].forEach(c=> tot[c] += m[c]); });
+  const pct = m => m.brutoConPeriodo > 0 ? m.ant / m.brutoConPeriodo : 0;
+  return { porMes, meses, matriz, detalle, tot, pct, sinPeriodoTot };
+}
+
+function rerpDesfPct(x){ return (x*100).toFixed(1).replace('.',',') + ' %'; }
+function rerpDesfColor(p){ return p >= 0.25 ? '#f87171' : (p >= 0.15 ? '#e3a008' : 'var(--ok)'); }
+
+function rerpDesfRender(){
+  const cont = document.getElementById('rerp-vista-desf');
+  const r = rerpDesfCalcular();
+  if(!r || !r.meses.length){ cont.innerHTML = '<div class="panel muted" style="padding:16px;">El archivo no trae fechas de factura, Entrega y Vencimiento válidas: no se puede calcular el desfasaje.</div>'; return; }
+  const ult = rerpDataCache.fechaMax ? rerpDataCache.fechaMax.toISOString().slice(0,7) : r.meses[r.meses.length-1];
+  if(!rerpDesfMes || !r.porMes[rerpDesfMes]) rerpDesfMes = r.porMes[ult] ? ult : r.meses[r.meses.length-1];
+  const m = r.porMes[rerpDesfMes];
+  const M = v => fmtMoney(v, 'ARS');
+  const kpi = (l,v,s)=>`<div class="panel" style="padding:14px;"><div class="muted" style="font-size:11px;text-transform:uppercase;">${l}</div><div style="font-size:24px;font-weight:700;margin-top:4px;">${v}</div><div class="muted" style="font-size:11px;margin-top:2px;">${s}</div></div>`;
+  const p = r.pct(m);
+  const filasMes = r.meses.map(k=>{
+    const x = r.porMes[k], pp = r.pct(x);
+    return `<tr style="border-top:1px solid var(--border);${k===rerpDesfMes?'background:rgba(56,189,248,0.07);':''}cursor:pointer;" data-desf-mes="${k}">
+      <td style="padding:6px 8px;font-weight:600;">${escapeHtml(mesLabel(k))}</td>
+      <td style="padding:6px 8px;text-align:right;">${M(x.bruto)}</td>
+      <td style="padding:6px 8px;text-align:right;">${M(x.cur)}</td>
+      <td style="padding:6px 8px;text-align:right;">${M(x.ant)}</td>
+      <td style="padding:6px 8px;text-align:right;color:${rerpDesfColor(pp)};font-weight:700;">${rerpDesfPct(pp)}</td>
+      <td style="padding:6px 8px;min-width:90px;"><div style="background:var(--border);border-radius:4px;height:8px;"><div style="width:${Math.min(100,pp*100*2)}%;background:${rerpDesfColor(pp)};height:8px;border-radius:4px;"></div></div></td>
+      <td style="padding:6px 8px;text-align:right;">${M(x.adel)}</td>
+      <td style="padding:6px 8px;text-align:right;">${M(x.nc)}</td></tr>`;
+  }).join('');
+  const lista = (obj, n)=> Object.entries(obj).map(([k,v])=>({ nombre:k, ...v, pct: v.bruto>0 ? v.ant/v.bruto : 0 })).sort((a,b)=> b.ant - a.ant).slice(0,n);
+  const tabla = (tit, arr, col)=>`<div><div style="font-weight:700;font-size:12.5px;margin:6px 0;">${tit}</div><div style="max-height:300px;overflow:auto;"><table style="width:100%;font-size:12px;border-collapse:collapse;">
+    <thead><tr style="text-align:left;color:var(--muted);"><th style="padding:5px 8px;">${col}</th><th style="padding:5px 8px;text-align:right;">Facturado</th><th style="padding:5px 8px;text-align:right;">De meses anteriores</th><th style="padding:5px 8px;text-align:right;">%</th></tr></thead>
+    <tbody>${arr.map(x=>`<tr style="border-top:1px solid var(--border);"><td style="padding:5px 8px;">${escapeHtml(x.nombre)}</td><td style="padding:5px 8px;text-align:right;">${M(x.bruto)}</td><td style="padding:5px 8px;text-align:right;">${M(x.ant)}</td><td style="padding:5px 8px;text-align:right;color:${rerpDesfColor(x.pct)};">${rerpDesfPct(x.pct)}</td></tr>`).join('')}</tbody></table></div></div>`;
+  cont.innerHTML = `
+    <div class="panel" style="padding:16px;margin-bottom:16px;">
+      <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center;">
+        <div>
+          <div style="font-weight:700;font-size:14px;">⏱ Desfasaje de facturación</div>
+          <div class="muted" style="font-size:11.5px;max-width:760px;">De lo facturado en cada mes (FC + ND, sin NC), qué parte corresponde a días de alquiler de meses anteriores. Cada comprobante se reparte por día entre el mes de su Entrega y el de su Vencimiento (ambos inclusive) y se compara con el mes en que se emitió la factura.</div>
+        </div>
+        <select id="rerp-desf-mes">${r.meses.map(k=>`<option value="${k}" ${k===rerpDesfMes?'selected':''}>${escapeHtml(mesLabel(k))}</option>`).join('')}</select>
+      </div>
+      <div class="dash-grid" style="grid-template-columns:repeat(auto-fill, minmax(210px, 1fr));margin:14px 0 0 0;">
+        ${kpi('Desfasaje ' + escapeHtml(mesLabel(rerpDesfMes)), `<span style="color:${rerpDesfColor(p)};font-size:32px;">${rerpDesfPct(p)}</span>`, `${M(m.ant)} de ${M(m.brutoConPeriodo)} facturados`)}
+        ${kpi('Del mes', M(m.cur), rerpDesfPct(m.brutoConPeriodo ? m.cur/m.brutoConPeriodo : 0) + ' de lo facturado')}
+        ${kpi('De meses anteriores', M(m.ant), `1 mes: ${M(m.a1)} · 2 meses: ${M(m.a2)} · 3 o más: ${M(m.a3)}`)}
+        ${kpi('Adelantado', M(m.adel), rerpDesfPct(m.brutoConPeriodo ? m.adel/m.brutoConPeriodo : 0) + ' corresponde a meses futuros')}
+        ${kpi('Acumulado del archivo', rerpDesfPct(r.pct(r.tot)), `${M(r.tot.ant)} de ${M(r.tot.brutoConPeriodo)}`)}
+      </div>
+      ${m.sinPeriodo ? `<div class="muted" style="font-size:11px;margin-top:10px;">${M(m.sinPeriodo)} de este mes no traen fechas de Entrega/Vencimiento y no entran en el cálculo.</div>` : ''}
+    </div>
+    <div class="panel" style="padding:16px;margin-bottom:16px;">
+      <div style="font-weight:700;font-size:14px;margin-bottom:8px;">Mes a mes <span class="muted" style="font-weight:400;font-size:11.5px;">(clic en un mes para ver el detalle)</span></div>
+      <div style="overflow:auto;"><table style="width:100%;font-size:12.5px;border-collapse:collapse;">
+        <thead><tr style="text-align:left;color:var(--muted);"><th style="padding:6px 8px;">Mes de factura</th><th style="padding:6px 8px;text-align:right;">Facturado (FC+ND)</th><th style="padding:6px 8px;text-align:right;">Del mes</th><th style="padding:6px 8px;text-align:right;">De meses anteriores</th><th style="padding:6px 8px;text-align:right;">% desfasaje</th><th></th><th style="padding:6px 8px;text-align:right;">Adelantado</th><th style="padding:6px 8px;text-align:right;">NC emitidas</th></tr></thead>
+        <tbody>${filasMes}</tbody>
+        <tfoot><tr style="border-top:2px solid var(--border);font-weight:700;"><td style="padding:6px 8px;">Total</td><td style="padding:6px 8px;text-align:right;">${M(r.tot.bruto)}</td><td style="padding:6px 8px;text-align:right;">${M(r.tot.cur)}</td><td style="padding:6px 8px;text-align:right;">${M(r.tot.ant)}</td><td style="padding:6px 8px;text-align:right;">${rerpDesfPct(r.pct(r.tot))}</td><td></td><td style="padding:6px 8px;text-align:right;">${M(r.tot.adel)}</td><td style="padding:6px 8px;text-align:right;">${M(r.tot.nc)}</td></tr></tfoot>
+      </table></div>
+    </div>
+    <div class="panel" style="padding:16px;margin-bottom:16px;">
+      <div style="font-weight:700;font-size:14px;margin-bottom:6px;">Detalle · ${escapeHtml(mesLabel(rerpDesfMes))}</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;">
+        ${tabla('Por sucursal', lista(m.porSuc, 10), 'Sucursal')}
+        ${tabla('Clientes con más alquiler de meses anteriores', lista(m.porCliente, 15), 'Cliente')}
+      </div>
+    </div>`;
+  document.getElementById('rerp-desf-mes').addEventListener('change', e=>{ rerpDesfMes = e.target.value; rerpDesfRender(); });
+  cont.querySelectorAll('[data-desf-mes]').forEach(tr=> tr.addEventListener('click', ()=>{ rerpDesfMes = tr.dataset.desfMes; rerpDesfRender(); }));
+}
+
+function rerpDesfAgregarHojas(wb){
+  const r = rerpDesfCalcular(); if(!r || !r.meses.length) return;
+  const h1 = ['Mes de factura','Facturado FC+ND (ARS)','Del mes (ARS)','De meses anteriores (ARS)','% desfasaje','De 1 mes antes (ARS)','De 2 meses antes (ARS)','De 3 o más meses antes (ARS)','Adelantado (ARS)','% adelantado','NC emitidas (ARS)','Sin fechas de período (ARS)'];
+  const fila = (lab, x)=> [lab, x.bruto, x.cur, x.ant, r.pct(x), x.a1, x.a2, x.a3, x.adel, x.brutoConPeriodo ? x.adel / x.brutoConPeriodo : 0, x.nc, x.sinPeriodo];
+  const rows = r.meses.map(k=> fila(rerpMesLabelSafe(k), r.porMes[k]));
+  rows.push(fila('TOTAL', r.tot));
+  const ws1 = XLSX.utils.aoa_to_sheet([h1, ...rows]);
+  ws1['!cols'] = h1.map(h=>({wch: Math.max(h.length+2, 16)}));
+  for(let i=1;i<=rows.length;i++){ [4,9].forEach(c=>{ const a = XLSX.utils.encode_cell({r:i,c}); if(ws1[a]) ws1[a].z = '0.0%'; }); }
+  XLSX.utils.book_append_sheet(wb, ws1, 'Desfasaje');
+  // Matriz: filas = mes de factura, columnas = mes devengado
+  const devs = [...new Set(r.meses.flatMap(k=> Object.keys(r.matriz[k] || {})))].sort();
+  const h2 = ['Mes de factura \\ Mes devengado', ...devs.map(rerpMesLabelSafe)];
+  const rows2 = r.meses.map(k=> [rerpMesLabelSafe(k), ...devs.map(dk=> Math.round(((r.matriz[k]||{})[dk]) || 0))]);
+  const ws2 = XLSX.utils.aoa_to_sheet([h2, ...rows2]);
+  ws2['!cols'] = h2.map((h,i)=>({wch: i===0 ? 30 : 16}));
+  XLSX.utils.book_append_sheet(wb, ws2, 'Factura vs devengado');
+  // Detalle de comprobantes con días de meses anteriores
+  const h3 = ['Mes de factura','Sucursal','Cliente','Comprobante','Equipo/Ítem','Modelo','Entrega','Vencimiento','Fecha factura','Monto (ARS)','De meses anteriores (ARS)'];
+  const rows3 = r.detalle.map(x=> [rerpMesLabelSafe(x.mes), x.sucursal, x.cliente, x.comprobante, x.items || '', x.modelo || '', fmtDate(x.entrega), fmtDate(x.venc), fmtDate(x.factura), x.monto, x.ant]);
+  const ws3 = XLSX.utils.aoa_to_sheet([h3, ...rows3]);
+  ws3['!cols'] = h3.map(h=>({wch: Math.max(h.length+2, 14)})); ws3['!cols'][2] = {wch:32};
+  XLSX.utils.book_append_sheet(wb, ws3, 'Desfasaje - detalle');
+}
 
 document.querySelectorAll('.rerp-subtab').forEach(b=> b.addEventListener('click', ()=> rerpMostrarVista(b.dataset.vista)));
 
