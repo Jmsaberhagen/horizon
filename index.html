@@ -5199,9 +5199,9 @@ body.es-maestro .panel-solo-maestro{display:block !important;}
     <h3 style="margin:20px 0 10px 0;font-size:13px;color:var(--accent);">Condiciones de pago</h3>
     <div class="field-grid cols-3">
       <div class="field">
-        <label>Tipo de cambio ($ por U$D) *</label>
+        <label>Tipo de cambio ($ por U$D) <span class="muted" style="text-transform:none;font-weight:400;">— opcional</span></label>
         <div style="display:flex;gap:8px;">
-          <input type="number" step="0.01" id="hv-tc" style="flex:1;">
+          <input type="number" step="0.01" id="hv-tc" style="flex:1;" placeholder="Vacío = solo en dólares">
           <button type="button" class="btn secondary small" id="btn-hv-tc-bna" title="Traer el TC BNA (venta) del último día hábil anterior">🔄 TC BNA</button>
         </div>
         <div class="muted" id="hv-tc-status" style="font-size:11px;margin-top:4px;"></div>
@@ -5233,7 +5233,7 @@ body.es-maestro .panel-solo-maestro{display:block !important;}
     <div id="hv-resumen" style="margin-top:16px;padding:12px 14px;border:1px solid var(--border);border-radius:8px;font-size:13px;"></div>
     <div class="table-wrap" style="margin-top:12px;">
       <table>
-        <thead><tr><th>Cuota</th><th style="text-align:right;">Capital U$D</th><th style="text-align:right;">Interés U$D</th><th style="text-align:right;">Cuota U$D</th><th style="text-align:right;">Cuota en $</th></tr></thead>
+        <thead><tr><th>Cuota</th><th style="text-align:right;">Capital U$D</th><th style="text-align:right;">Interés U$D</th><th style="text-align:right;">Cuota U$D</th><th style="text-align:right;" id="hv-th-ars">Cuota en $</th></tr></thead>
         <tbody id="hv-cuotas-tbody"></tbody>
       </table>
     </div>
@@ -25789,7 +25789,7 @@ function calcularPlanVenta(o){
   const anticipoArs = Math.round(anticipo * tc);
   const totalUsd = anticipo + cuotas.reduce((a, c) => a + c.usd, 0);
   const totalArs = anticipoArs + cuotas.reduce((a, c) => a + c.ars, 0);
-  return { neto, iva, ivaPct, proforma, tc, proformaArs: Math.round(proforma * tc), anticipo, anticipoArs, financiado,
+  return { neto, iva, ivaPct, proforma, tc, enPesos: tc > 0, proformaArs: Math.round(proforma * tc), anticipo, anticipoArs, financiado,
     plan, tasa: tasa * 100, cuotas, interesTotal, totalUsd, totalArs };
 }
 const hvN2 = v => Number(v).toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -25882,8 +25882,7 @@ function generarCotizacionVentaPDF(cot){
     ['Total neto', fmtMoney(calc.neto, 'USD')],
     [`IVA ${String(calc.ivaPct).replace('.', ',')}%`, fmtMoney(calc.iva, 'USD')],
     ['Total proforma', fmtMoney(calc.proforma, 'USD'), true],
-    ['Tipo de cambio de referencia', '$ ' + hvN2(calc.tc)],
-    ['Total proforma en pesos', '$ ' + hvN0(calc.proformaArs), true],
+    ...(calc.enPesos ? [['Tipo de cambio de referencia', '$ ' + hvN2(calc.tc)], ['Total proforma en pesos', '$ ' + hvN0(calc.proformaArs), true]] : []),
   ];
   doc.setFillColor(244, 245, 247); doc.setDrawColor(222); doc.setLineWidth(0.2);
   doc.roundedRect(bx, y - 4, bw, filas.length * 6.4 + 4, 1.5, 1.5, 'FD');
@@ -25906,8 +25905,8 @@ function generarCotizacionVentaPDF(cot){
     : `Cuotas 1 a ${calc.plan.sinInteres} sin interés. Cuotas ${calc.plan.sinInteres + 1} a ${calc.plan.cuotas} con interés del ${String(calc.tasa).replace('.', ',')}% nominal anual sobre saldo.`;
   doc.text(descr, marginX, y); doc.setTextColor(0);
   y += 6;
-  const C = { n: marginX + 2, cap: 82, int: 110, usd: 146, ars: R - 2 };
-  y = encTabla(y, [{ t: 'Cuota', x: C.n }, { t: 'Capital U$D', x: C.cap, right: true }, { t: 'Interés U$D', x: C.int, right: true }, { t: 'Cuota U$D', x: C.usd, right: true }, { t: 'Cuota en $', x: C.ars, right: true }]);
+  const C = calc.enPesos ? { n: marginX + 2, cap: 82, int: 110, usd: 146, ars: R - 2 } : { n: marginX + 2, cap: 110, int: 140, usd: R - 2, ars: R - 2 };
+  y = encTabla(y, [{ t: 'Cuota', x: C.n }, { t: 'Capital U$D', x: C.cap, right: true }, { t: 'Interés U$D', x: C.int, right: true }, { t: 'Cuota U$D', x: C.usd, right: true }, ...(calc.enPesos ? [{ t: 'Cuota en $', x: C.ars, right: true }] : [])]);
   let z = 0;
   const fila = (n, cap, inte, usd, ars, negrita) => {
     if(z++ % 2 === 0){ doc.setFillColor(246, 247, 249); doc.rect(marginX, y - 4.2, pageWidth - marginX * 2, 5.7, 'F'); }
@@ -25916,7 +25915,7 @@ function generarCotizacionVentaPDF(cot){
     doc.text(cap, C.cap, y, { align: 'right' });
     doc.text(inte, C.int, y, { align: 'right' });
     doc.text(usd, C.usd, y, { align: 'right' });
-    doc.text(ars, C.ars, y, { align: 'right' });
+    if(calc.enPesos) doc.text(ars, C.ars, y, { align: 'right' });
     y += 5.9;
   };
   if(calc.anticipo > 0) fila('Anticipo', hvN2(calc.anticipo), '—', hvN2(calc.anticipo), hvN0(calc.anticipoArs));
@@ -25934,8 +25933,8 @@ function generarCotizacionVentaPDF(cot){
   const fechaTc = cot.tc_fecha ? ` (${fmtDate(cot.tc_fecha)})` : '';
   const conds = [
     `Los equipos se cotizan en dólares estadounidenses. El IVA (${String(calc.ivaPct).replace('.', ',')}%) está incluido en el total proforma.`,
-    `El pago se realiza en pesos, al tipo de cambio de referencia de $ ${hvN2(calc.tc)} por U$D${fechaTc}.`,
-    'Si al momento del pago existiera diferencia de cambio, se emitirá una nota de débito por dicha diferencia.',
+    ...(calc.enPesos ? [`El pago se realiza en pesos, al tipo de cambio de referencia de $ ${hvN2(calc.tc)} por U$D${fechaTc}.`,
+    'Si al momento del pago existiera diferencia de cambio, se emitirá una nota de débito por dicha diferencia.'] : ['El pago se realiza en dólares estadounidenses.']),
     `Validez de la oferta: ${cot.validez_dias || 7} días desde la fecha de emisión.`,
   ];
   conds.forEach(l => { const ls = doc.splitTextToSize('• ' + l, pageWidth - marginX * 2); doc.text(ls, marginX, y); y += ls.length * 4.6 + 0.8; });
@@ -26128,17 +26127,18 @@ function hvRecalcular(){
       <div><span class="muted">Total neto</span><br><b>${fmtMoney(c.neto,'USD')}</b></div>
       <div><span class="muted">IVA ${String(c.ivaPct).replace('.',',')} %</span><br><b>${fmtMoney(c.iva,'USD')}</b></div>
       <div><span class="muted">Total proforma</span><br><b>${fmtMoney(c.proforma,'USD')}</b></div>
-      <div><span class="muted">Proforma en pesos (TC $ ${c.tc ? hvN2(c.tc) : '—'})</span><br><b>$ ${hvN0(c.proformaArs)}</b></div>
-      ${c.anticipo > 0 ? `<div><span class="muted">Anticipo</span><br><b>${fmtMoney(c.anticipo,'USD')} · $ ${hvN0(c.anticipoArs)}</b></div>` : ''}
+      ${c.enPesos ? `<div><span class="muted">Proforma en pesos (TC $ ${hvN2(c.tc)})</span><br><b>$ ${hvN0(c.proformaArs)}</b></div>` : ''}
+      ${c.anticipo > 0 ? `<div><span class="muted">Anticipo</span><br><b>${fmtMoney(c.anticipo,'USD')}${c.enPesos ? ' · $ ' + hvN0(c.anticipoArs) : ''}</b></div>` : ''}
       <div><span class="muted">Intereses totales</span><br><b>${fmtMoney(c.interesTotal,'USD')}</b></div>
-      <div><span class="muted">Total a pagar</span><br><b>${fmtMoney(c.totalUsd,'USD')} · $ ${hvN0(c.totalArs)}</b></div>
+      <div><span class="muted">Total a pagar</span><br><b>${fmtMoney(c.totalUsd,'USD')}${c.enPesos ? ' · $ ' + hvN0(c.totalArs) : ''}</b></div>
     </div>`;
   document.getElementById('hv-cuotas-tbody').innerHTML = c.cuotas.map(q => `
     <tr style="${q.conInteres ? 'background:rgba(226,35,41,.10);' : ''}">
       <td>${q.n}${q.conInteres ? ' <span class="muted" style="font-size:11px;">con interés</span>' : ''}</td>
       <td style="text-align:right;">${hvN2(q.capital)}</td><td style="text-align:right;">${q.interes > 0 ? hvN2(q.interes) : '—'}</td>
-      <td style="text-align:right;">${hvN2(q.usd)}</td><td style="text-align:right;">${hvN0(q.ars)}</td>
+      <td style="text-align:right;">${hvN2(q.usd)}</td>${c.enPesos ? `<td style="text-align:right;">${hvN0(q.ars)}</td>` : ''}
     </tr>`).join('');
+  { const th = document.getElementById('hv-th-ars'); if(th) th.style.display = c.enPesos ? '' : 'none'; }
 }
 function renderHvItemsTabla(){
   const tbody = document.getElementById('hv-items-tbody');
@@ -26188,7 +26188,7 @@ document.getElementById('btn-hv-agregar-item').addEventListener('click', ()=>{
 ['hv-plan','hv-tasa_anual','hv-anticipo_valor','hv-anticipo_tipo'].forEach(id => document.getElementById(id).addEventListener('input', hvRecalcular));
 document.getElementById('hv-tc').addEventListener('input', ()=>{
   hvTcFuente = 'Manual'; hvTcFecha = null;
-  document.getElementById('hv-tc-status').textContent = 'Valor cargado a mano';
+  document.getElementById('hv-tc-status').textContent = Number(document.getElementById('hv-tc').value) > 0 ? 'Valor cargado a mano' : 'Sin tipo de cambio: el presupuesto sale solo en dólares';
   hvRecalcular();
 });
 document.getElementById('btn-hv-tc-bna').addEventListener('click', async ()=>{
@@ -26284,9 +26284,9 @@ function hvArmarPayload(){
     fecha_emision: document.getElementById('hv-fecha_emision').value || hoyIso(),
     validez_dias: Number(document.getElementById('hv-validez_dias').value) || 7,
     iva_pct: IVA_MAQUINAS,
-    tipo_cambio: Number(document.getElementById('hv-tc').value),
-    tipo_cambio_fuente: hvTcFuente || 'Manual',
-    tipo_cambio_fecha: hvTcFecha || null,
+    tipo_cambio: Number(document.getElementById('hv-tc').value) > 0 ? Number(document.getElementById('hv-tc').value) : null,
+    tipo_cambio_fuente: Number(document.getElementById('hv-tc').value) > 0 ? (hvTcFuente || 'Manual') : null,
+    tipo_cambio_fecha: Number(document.getElementById('hv-tc').value) > 0 ? (hvTcFecha || null) : null,
     plan: Number(document.getElementById('hv-plan').value),
     tasa_anual: Number(document.getElementById('hv-tasa_anual').value) || 0,
     anticipo_tipo: document.getElementById('hv-anticipo_tipo').value,
@@ -26297,7 +26297,6 @@ function hvArmarPayload(){
 function hvValidar(){
   const items = hventaItemsState.filter(it => (it.modelo||'').trim() && Number(it.cantidad) > 0);
   if(items.length === 0){ showToast('Agregá al menos un equipo con modelo y cantidad', true); return null; }
-  if(!(Number(document.getElementById('hv-tc').value) > 0)){ showToast('Cargá el tipo de cambio', true); return null; }
   if(!document.getElementById('hv-cliente_id').value && !document.getElementById('hv-empresa_nombre').value.trim()){
     showToast('Elegí un cliente o escribí el nombre de la empresa', true); return null;
   }
