@@ -1479,6 +1479,7 @@ body.es-maestro .panel-solo-maestro{display:block !important;}
         <option value="sin">⚠ Sin precio colocado</option>
       </select>
       <div style="flex:1"></div>
+      <button class="btn secondary" id="btn-buscar-serie" title="Escribí una serie y te dice si estuvo en algún contrato y por cuál fue reemplazada">🔎 Buscar serie</button>
       <button class="btn secondary" id="btn-export-contratos-csv">Exportar CSV</button>
       <button class="btn secondary" id="btn-export-contratos-xls">Exportar XLSX</button>
       <button class="btn secondary" id="btn-export-contratos-redistribucion-pdf">📦 PDF Redistribución por Modelo</button>
@@ -4842,6 +4843,18 @@ body.es-maestro .panel-solo-maestro{display:block !important;}
   </div>
 </div>
 
+<div class="overlay" id="modal-bs-overlay">
+  <div class="modal wide">
+    <h2>🔎 ¿Qué pasó con esta serie?</h2>
+    <div class="muted" style="font-size:12px;margin-bottom:12px;">Ingresá la serie que figura en la OC del cliente. Te muestro en qué contratos estuvo y, si fue reemplazada, por cuál serie.</div>
+    <div style="display:flex;gap:8px;">
+      <input type="text" id="bs-q" placeholder="Ej: 2431171070" style="flex:1;" autocomplete="off">
+      <button class="btn" id="btn-bs-buscar">Buscar</button>
+    </div>
+    <div id="bs-res" style="margin-top:14px;max-height:55vh;overflow:auto;"></div>
+    <div class="modal-actions"><button class="btn secondary" id="btn-bs-cerrar">Cerrar</button></div>
+  </div>
+</div>
 <div class="overlay" id="modal-da-overlay">
   <div class="modal wide">
     <h2>🎁→💼 Pasar contrato DEMO a alquiler</h2>
@@ -7508,6 +7521,94 @@ document.getElementById('btn-contrato-save').addEventListener('click', async ()=
     }
   }
 });
+
+
+// ---------- Buscar serie: ¿estuvo en un contrato y fue reemplazada? ----------
+async function bsBuscar(){
+  const box = document.getElementById('bs-res');
+  let q = document.getElementById('bs-q').value.trim();
+  if(q.length < 3){ box.innerHTML = '<div class="muted">Ingresá al menos 3 caracteres.</div>'; return; }
+  box.innerHTML = '<div class="muted">Buscando…</div>';
+  try{
+    const pat = '%' + q.replace(/[%_,()]/g,'') + '%';
+    const qU = q.toUpperCase().replace(/\s+/g,'');
+    const norm = v => String(v||'').toUpperCase().replace(/\s+/g,'');
+    const [rLog, rEq] = await Promise.all([
+      supabaseClient.from('contratos_cambios_serie').select('*').or(`serie_anterior.ilike.${pat},serie_nueva.ilike.${pat}`).limit(200),
+      supabaseClient.from('equipos').select('id,numero_serie,modelo').ilike('numero_serie', pat).limit(50)
+    ]);
+    if(rLog.error) throw rLog.error; if(rEq.error) throw rEq.error;
+    const eqIds = (rEq.data||[]).map(e => e.id);
+    const ids = new Set((rLog.data||[]).map(x => x.contrato_id));
+    if(eqIds.length){
+      const [rH, rC] = await Promise.all([
+        supabaseClient.from('equipos_historial_estado').select('contrato_id').in('equipo_id', eqIds).not('contrato_id','is',null).in('estado',['alquilada','demo']).limit(1000),
+        supabaseClient.from('contratos').select('id').in('equipo_id', eqIds).limit(200)
+      ]);
+      (rH.data||[]).forEach(x => ids.add(x.contrato_id)); (rC.data||[]).forEach(x => ids.add(x.id));
+    }
+    if(!ids.size){
+      box.innerHTML = `<div style="padding:12px;border:1px solid var(--border,#ddd);border-radius:8px;">No encontré la serie <b>${escapeHtml(q)}</b> en ningún contrato ni en cambios de serie.${eqIds.length ? ' Existe en la flota pero nunca estuvo en un contrato.' : ' Tampoco figura en la flota: revisá cómo está escrita.'}</div>`;
+      return;
+    }
+    const idList = [...ids];
+    const [rCt, rLogAll, rHist] = await Promise.all([
+      supabaseClient.from('contratos').select('id,remito,orden_de_compra,estado,es_demo,fecha_salida,fecha_baja,equipo_id,clientes(razon_social),equipos(numero_serie,modelo)').in('id', idList),
+      supabaseClient.from('contratos_cambios_serie').select('*').in('contrato_id', idList).order('fecha_cambio',{ascending:true}).order('id',{ascending:true}),
+      supabaseClient.from('equipos_historial_estado').select('contrato_id,equipo_id,fecha_desde,fecha_hasta').in('contrato_id', idList).in('estado',['alquilada','demo']).limit(2000)
+    ]);
+    if(rCt.error) throw rCt.error; if(rLogAll.error) throw rLogAll.error; if(rHist.error) throw rHist.error;
+    const hEq = [...new Set((rHist.data||[]).map(h => h.equipo_id))];
+    const serieDe = {}; 
+    if(hEq.length){ const r = await supabaseClient.from('equipos').select('id,numero_serie,modelo').in('id', hEq); (r.data||[]).forEach(e => serieDe[e.id] = e); }
+    const cards = (rCt.data||[]).sort((a,b)=> b.id - a.id).map(c => {
+      const logs = (rLogAll.data||[]).filter(x => x.contrato_id === c.id);
+      const hist = (rHist.data||[]).filter(h => h.contrato_id === c.id);
+      const porEq = {};
+      hist.forEach(h => { const o = porEq[h.equipo_id] || (porEq[h.equipo_id] = {id:h.equipo_id, desde:h.fecha_desde, hasta:h.fecha_hasta, abierto:false}); if(h.fecha_desde < o.desde) o.desde = h.fecha_desde; if(!h.fecha_hasta) o.abierto = true; else if(!o.hasta || h.fecha_hasta > o.hasta) o.hasta = h.fecha_hasta; });
+      const cadena = Object.values(porEq).sort((a,b)=> String(a.desde).localeCompare(String(b.desde)));
+      const actual = c.equipos ? c.equipos.numero_serie : '—';
+      const hit = v => norm(v).includes(qU);
+      const marca = v => hit(v) ? `<mark style="background:#ffe58a;padding:0 3px;border-radius:3px;">${escapeHtml(v)}</mark>` : escapeHtml(v||'—');
+      // veredicto
+      const reemp = logs.filter(x => !x.revertido && hit(x.serie_anterior));
+      let veredicto;
+      if(reemp.length){
+        const u = reemp[reemp.length-1];
+        veredicto = `<div style="font-weight:600;color:#b45309;">⚠ La serie ${escapeHtml(u.serie_anterior)} fue reemplazada por ${escapeHtml(u.serie_nueva)} el ${fmtDate(u.fecha_cambio)}.${norm(actual)!==norm(u.serie_nueva) ? ' Hoy el contrato tiene la serie ' + escapeHtml(actual) + '.' : ''}</div>`;
+      } else if(hit(actual)){
+        veredicto = `<div style="font-weight:600;color:#15803d;">✅ ${escapeHtml(actual)} es la serie actual de este contrato.</div>`;
+      } else {
+        const antes = cadena.filter(h => serieDe[h.id] && hit(serieDe[h.id].numero_serie));
+        veredicto = antes.length ? `<div style="font-weight:600;color:#b45309;">⚠ La serie estuvo en este contrato (${fmtDate(antes[0].desde)}${antes[0].hasta ? ' → ' + fmtDate(antes[0].hasta) : ''}) y hoy el contrato tiene la serie ${escapeHtml(actual)}.</div>` : '<div class="muted">La serie figura en un cambio revertido.</div>';
+      }
+      const lineasLog = logs.map(x => `<div style="${x.revertido?'text-decoration:line-through;opacity:.6;':''}">🔄 ${fmtDate(x.fecha_cambio)} · ${marca(x.serie_anterior)}${x.modelo_anterior ? ' ('+escapeHtml(x.modelo_anterior)+')' : ''} → ${marca(x.serie_nueva)}${x.modelo_nueva ? ' ('+escapeHtml(x.modelo_nueva)+')' : ''}${x.motivo ? ' · ' + escapeHtml(x.motivo) : ''}${x.remito ? ' · Remito ' + escapeHtml(x.remito) : ''}${x.revertido ? ' · <i>revertido</i>' : ''}</div>`).join('');
+      const lineasHist = (!logs.length && cadena.length > 1) ? '<div class="muted" style="font-size:12px;margin-top:4px;">Sin registro de cambio; deducido del historial de la máquina:</div>' + cadena.map(h => `<div>• ${marca(serieDe[h.id] ? serieDe[h.id].numero_serie : '#'+h.id)}${serieDe[h.id] && serieDe[h.id].modelo ? ' ('+escapeHtml(serieDe[h.id].modelo)+')' : ''} · ${fmtDate(h.desde)} → ${h.abierto || !h.hasta ? 'vigente' : fmtDate(h.hasta)}</div>`).join('') : '';
+      return `<div style="border:1px solid var(--border,#ddd);border-radius:8px;padding:10px 12px;margin-bottom:10px;">
+        <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;"><div><b>${escapeHtml(c.clientes ? c.clientes.razon_social : '—')}</b> · Remito ${escapeHtml(c.remito||'—')}${c.orden_de_compra ? ' · OC ' + escapeHtml(c.orden_de_compra) : ''}</div>
+        <div class="muted" style="font-size:12px;">${c.es_demo ? '🎁 DEMO · ' : ''}${escapeHtml(c.estado||'')}${c.fecha_baja ? ' · baja ' + fmtDate(c.fecha_baja) : ''} · salida ${fmtDate(c.fecha_salida)}</div></div>
+        <div style="margin:6px 0;">${veredicto}</div>
+        <div style="font-size:13px;">Serie actual: <b>${escapeHtml(actual)}</b>${c.equipos && c.equipos.modelo ? ' — ' + escapeHtml(c.equipos.modelo) : ''}</div>
+        <div style="font-size:13px;margin-top:4px;">${lineasLog}${lineasHist}</div>
+        <div style="margin-top:6px;"><button class="btn secondary" style="padding:3px 10px;font-size:12px;" onclick="bsIrAContrato(${c.id})">Abrir contrato</button></div>
+      </div>`;
+    });
+    box.innerHTML = cards.join('');
+  } catch(err){
+    console.error(err);
+    box.innerHTML = `<div style="color:#b91c1c;">No se pudo buscar: ${escapeHtml(err.message||String(err))}</div>`;
+  }
+}
+async function bsIrAContrato(id){
+  if(!contratosCache.find(x => x.id === id)){ showToast('El contrato no está en la lista cargada (probablemente tiene un filtro activo o es antiguo).', true); return; }
+  document.getElementById('modal-bs-overlay').classList.remove('open');
+  openEditContrato(id);
+}
+document.getElementById('btn-buscar-serie').addEventListener('click', ()=>{ document.getElementById('modal-bs-overlay').classList.add('open'); const i = document.getElementById('bs-q'); i.focus(); i.select(); });
+document.getElementById('btn-bs-cerrar').addEventListener('click', ()=> document.getElementById('modal-bs-overlay').classList.remove('open'));
+document.getElementById('modal-bs-overlay').addEventListener('click', e => { if(e.target.id === 'modal-bs-overlay') e.target.classList.remove('open'); });
+document.getElementById('btn-bs-buscar').addEventListener('click', bsBuscar);
+document.getElementById('bs-q').addEventListener('keydown', e => { if(e.key === 'Enter') bsBuscar(); });
 
 // ---------- Cambiar serie de la máquina en un contrato activo ----------
 async function cargarCambiosSerieContrato(contratoId){
