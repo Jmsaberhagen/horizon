@@ -8985,6 +8985,11 @@ document.getElementById('btn-pendiente-save').addEventListener('click', async ()
     document.getElementById('modal-pendiente-overlay').classList.remove('open');
     contratoSearchInput.disabled = false;
     await loadContratos();
+    // Si se facturó (o se corrigió el período de) un pendiente, el "último período facturado"
+    // del contrato cambió: regeneramos los períodos siguientes a partir del día siguiente.
+    if(estado === 'facturado'){
+      try{ await autoGenerarPendientesDelMes(); }catch(e){ console.warn('Regeneración de pendientes tras facturar', e); }
+    }
     await loadPendientes();
     populateReportesFiltros();
     renderReportes();
@@ -10908,7 +10913,7 @@ const SECCIONES_PERMISOS = [
   { key:'modalidadfact',      label:'Modalidad de Facturación (encuesta a comerciales)', acciones:[['ver','Ver'],['editar','Completar / editar']] },
   { key:'stockvalorizado',    label:'Stock Valorizado (Haulotte)', acciones:[['ver','Ver / usar']] },
   { key:'haulotte_repuestos', label:'Artículos Haulotte', acciones:[['ver','Ver'],['crear','Crear'],['editar','Editar'],['eliminar','Eliminar']] },
-  { key:'haulotte_ventas', label:'Cotizador de Máquinas (Haulotte)', acciones:[['ver','Ver'],['crear','Crear / editar'],['anular','Anular']] },
+  { key:'haulotte_ventas', label:'Cotizador de Máquinas (Haulotte)', acciones:[['ver','Ver'],['crear','Crear / editar'],['anular','Anular'],['cuotas_18_24','Cotizar en 18 y 24 cuotas (sin esto solo hasta 12)']] },
   { key:'haulotte_presupuestos', label:'Presupuestos de Repuestos (Haulotte)', acciones:[['ver','Ver'],['crear','Crear / editar'],['anular','Anular'],['margen','Editar margen de utilidad']] },
   { key:'panoramacobranzas',  label:'Panorama de Cobranzas',   acciones:[['ver','Ver / usar']] },
   { key:'panoramaproveedores', label:'Panorama de Deuda a Proveedores', acciones:[['ver','Ver / usar']] },
@@ -11684,6 +11689,7 @@ const PM_DESC = {
   'contratos.requiere_autorizacion':'Cada contrato que cargue queda en “Pendientes de autorización” hasta que un maestro lo apruebe',
   'contratos.autorizar':'Ver la card y autorizar / rechazar contratos pendientes (solo maestros de confianza)',
   'accesos_web.ver_claves':'Mostrar y copiar las contraseñas (cada uso queda registrado). Sin esto ve los portales pero no las claves',
+  'haulotte_ventas.cuotas_18_24':'Habilita los planes de 18 y 24 cuotas en el cotizador de máquinas. Sin este permiso el usuario solo ve planes hasta 12 cuotas',
   'contratos.demo_a_alquiler':'Convierte un contrato DEMO en alquiler: elige el presupuesto de respaldo y la fecha desde la que empieza a facturarse',
   'contratos.cambiar_modalidad':'Cambia la periodicidad y el precio de un contrato en curso, acredita las facturas afectadas con NC y recalcula los períodos a facturar',
   'contratos.cambiar_serie':'Reemplaza la máquina de un contrato activo por otra serie sin dar de baja el contrato ni tocar la facturación',
@@ -25860,7 +25866,22 @@ const PLANES_VENTA = {
   7:  { cuotas: 7,  sinInteres: 6 },
   8:  { cuotas: 8,  sinInteres: 6 },
   12: { cuotas: 12, sinInteres: 6 },
+  18: { cuotas: 18, sinInteres: 6 },   // requiere permiso haulotte_ventas.cuotas_18_24
+  24: { cuotas: 24, sinInteres: 6 },   // requiere permiso haulotte_ventas.cuotas_18_24
 };
+const HV_PLANES_LISTA = [
+  [3,'3 cuotas (sin interés)'], [6,'6 cuotas (sin interés)'], [7,'7 cuotas (6 sin interés + 1 con interés)'],
+  [8,'8 cuotas (6 sin interés + 2 con interés)'], [12,'12 cuotas (6 sin interés + 6 con interés)'],
+  [18,'18 cuotas (6 sin interés + 12 con interés)'], [24,'24 cuotas (6 sin interés + 18 con interés)'],
+];
+// Arma las opciones del plan: 18 y 24 solo si el usuario tiene el permiso (o si el presupuesto ya las traía).
+function hvPlanRefrescar(actual){
+  const sel = document.getElementById('hv-plan');
+  const ok = puede('haulotte_ventas','cuotas_18_24');
+  const act = Number(actual) || 12;
+  sel.innerHTML = HV_PLANES_LISTA.filter(([n]) => n <= 12 || ok || n === act).map(([n,t]) => `<option value="${n}">${t}</option>`).join('');
+  sel.value = String(act);
+}
 const IVA_MAQUINAS = 10.5;
 const TASA_ANUAL_DEFECTO = 8;
 
@@ -26319,7 +26340,7 @@ function resetHventaForm(){
   document.getElementById('hv-modal-numero').textContent = '';
   document.getElementById('hv-fecha_emision').value = hoyIso();
   document.getElementById('hv-validez_dias').value = 7;
-  document.getElementById('hv-plan').value = 12;
+  hvPlanRefrescar(12);
   document.getElementById('hv-tasa_anual').value = TASA_ANUAL_DEFECTO;
   document.getElementById('hv-anticipo_valor').value = 0;
   document.getElementById('hv-anticipo_tipo').value = 'pct';
@@ -26362,7 +26383,7 @@ function abrirEditarHventa(id){
   document.getElementById('hv-tc').value = v.tipo_cambio || '';
   hvTcFuente = v.tipo_cambio_fuente || null; hvTcFecha = v.tipo_cambio_fecha || null;
   document.getElementById('hv-tc-status').textContent = hvTcFuente ? `${hvTcFuente}${hvTcFecha ? ' del ' + fmtDate(hvTcFecha) : ''}` : '';
-  document.getElementById('hv-plan').value = v.plan;
+  hvPlanRefrescar(v.plan);
   document.getElementById('hv-tasa_anual').value = v.tasa_anual;
   document.getElementById('hv-anticipo_valor').value = v.anticipo_valor || 0;
   document.getElementById('hv-anticipo_tipo').value = v.anticipo_tipo || 'pct';
